@@ -1,0 +1,503 @@
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from conftest import TEST_TENANT_ID
+from sqlalchemy.exc import IntegrityError
+from test_api import auth_headers
+
+from worktrace_api.database import RecordingRecord, SessionLocal
+
+
+def create_recording(client, has_audio=True):
+    response = client.post(
+        "/recordings",
+        headers=auth_headers(),
+        json={"workflow_name": "Approve invoice", "has_audio": has_audio},
+    )
+    assert response.status_code == 201
+    assert response.json()["source_type"] == "desktop"
+    return response.json()
+
+
+def upload_chunk(
+    client,
+    recording_id,
+    index,
+    payload=b"chunk",
+    checksum=None,
+    idempotency_key=None,
+    content_type=None,
+    metadata=None,
+    media_type="application/octet-stream",
+    filename=None,
+):
+    checksum = checksum or hashlib.sha256(payload).hexdigest()
+    return client.put(
+        f"/recordings/{recording_id}/chunks/{index}",
+        headers=auth_headers(),
+        data={
+            "content_type": content_type or ("audio" if index == 0 else "events"),
+            "timestamp_start_ms": index * 10_000,
+            "timestamp_end_ms": (index + 1) * 10_000,
+            "checksum_sha256": checksum,
+            "idempotency_key": idempotency_key or f"{recording_id}:{index}",
+            "payload_size": len(payload),
+            "metadata_json": json.dumps(metadata or {}),
+        },
+        files={"file": (filename or f"chunk-{index}.bin", payload, media_type)},
+    )
+
+
+def test_resumable_chunk_upload_and_status_pipeline(client):
+    recording = create_recording(client, has_audio=False)
+    before_screenshot_id = str(uuid4())
+    after_screenshot_id = str(uuid4())
+    event_id = str(uuid4())
+    before_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + b"\x00\x00\x05\x00\x00\x00\x02\xd0"
+    after_png = before_png + b"changed"
+    event_payload = json.dumps(
+        {
+            "id": event_id,
+            "sequence": 1,
+            "timestamp": "2026-06-19T10:00:00Z",
+            "type": "click",
+            "data": {
+                "x": 480,
+                "y": 320,
+                "button": "left",
+                "application": "ERP Desktop",
+                "targetLabel": "Approve invoice",
+            },
+            "beforeScreenshotId": before_screenshot_id,
+        }
+    ).encode()
+
+    first = upload_chunk(
+        client,
+        recording["id"],
+        0,
+        before_png,
+        content_type="screenshots",
+        metadata={
+            "id": before_screenshot_id,
+            "sequence": 1,
+            "capturedAt": "2026-06-19T09:59:59Z",
+            "changeScore": 0,
+        },
+        media_type="image/png",
+    )
+    second = upload_chunk(
+        client,
+        recording["id"],
+        1,
+        event_payload,
+        content_type="events",
+        media_type="application/x-ndjson",
+    )
+    third = upload_chunk(
+        client,
+        recording["id"],
+        2,
+        after_png,
+        content_type="screenshots",
+        metadata={
+            "id": after_screenshot_id,
+            "sequence": 2,
+            "capturedAt": "2026-06-19T10:00:01Z",
+            "eventIds": [event_id],
+            "changeScore": 0.24,
+        },
+        media_type="image/png",
+    )
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert third.status_code == 200
+
+    duplicate = upload_chunk(
+        client,
+        recording["id"],
+        0,
+        before_png,
+        content_type="screenshots",
+        metadata={
+            "id": before_screenshot_id,
+            "sequence": 1,
+            "capturedAt": "2026-06-19T09:59:59Z",
+            "changeScore": 0,
+        },
+        media_type="image/png",
+    )
+    assert duplicate.status_code == 200
+    assert duplicate.json()["duplicate"] is True
+
+    completed = client.post(
+        f"/recordings/{recording['id']}/complete",
+        headers=auth_headers(),
+        json={"expected_chunk_count": 3},
+    )
+    assert completed.status_code == 200
+    completed_recording = completed.json()
+    assert completed_recording["status"] == "ready_for_review"
+    assert completed_recording["session_id"]
+    late = upload_chunk(client, recording["id"], 3, b"late")
+    assert late.status_code == 409
+
+    current = client.get(f"/recordings/{recording['id']}/status", headers=auth_headers())
+    assert current.status_code == 200
+    assert current.json()["recording"]["status"] == "ready_for_review"
+    assert current.json()["stages"] == [
+        "recording",
+        "uploading",
+        "validating",
+        "processing_screenshots",
+        "aligning_evidence",
+        "generating_sop",
+        "ready_for_review",
+        "completed",
+    ]
+    repeated = client.get(f"/recordings/{recording['id']}/status", headers=auth_headers())
+    assert repeated.json()["recording"]["status"] == "ready_for_review"
+
+    session = client.get(
+        f"/sessions/{completed_recording['session_id']}", headers=auth_headers()
+    )
+    assert session.status_code == 200
+    event = session.json()["events"][0]
+    assert session.json()["source_type"] == "desktop"
+    assert session.json()["recording_id"] == recording["id"]
+    assert event["event_type"] == "click"
+    assert event["before_screenshot_id"] == before_screenshot_id
+    assert event["after_screenshot_id"] == after_screenshot_id
+    annotation = event["event_data"]["evidenceAnnotation"]
+    assert annotation["type"] == "click_rectangle"
+    assert annotation["coordinate_space"] == "global_screen"
+    assert annotation["bounds"] == {"x": 432.0, "y": 284.0, "width": 96.0, "height": 72.0}
+
+    export = client.get(
+        f"/exports/{completed_recording['session_id']}", headers=auth_headers()
+    )
+    assert export.status_code == 200
+    assert len(export.json()["sops"]) == 1
+    assert export.json()["sops"][0]["status"] == "draft"
+    assert export.json()["sops"][0]["steps"][0]["screenshot_reference"] == after_screenshot_id
+    assert export.json()["sops"][0]["steps"][0]["evidence_annotations"][0]["event_id"] == event_id
+
+
+def test_audio_recording_keeps_transcript_placeholder(client):
+    recording = create_recording(client, has_audio=True)
+    screenshot_id = str(uuid4())
+    event_id = str(uuid4())
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + b"\x00\x00\x05\x00\x00\x00\x02\xd0"
+    event_payload = json.dumps(
+        {
+            "id": event_id,
+            "sequence": 1,
+            "timestamp": "2026-06-19T10:00:00Z",
+            "type": "click",
+            "data": {"x": 320, "y": 240, "button": "left"},
+        }
+    ).encode()
+
+    assert (
+        upload_chunk(
+            client,
+            recording["id"],
+            0,
+            b"audio-bytes",
+            content_type="audio",
+            media_type="audio/webm",
+        ).status_code
+        == 200
+    )
+    assert (
+        upload_chunk(
+            client,
+            recording["id"],
+            1,
+            event_payload,
+            content_type="events",
+            media_type="application/x-ndjson",
+        ).status_code
+        == 200
+    )
+    assert (
+        upload_chunk(
+            client,
+            recording["id"],
+            2,
+            png,
+            content_type="screenshots",
+            metadata={
+                "id": screenshot_id,
+                "sequence": 1,
+                "capturedAt": "2026-06-19T10:00:01Z",
+                "eventIds": [event_id],
+            },
+            media_type="image/png",
+        ).status_code
+        == 200
+    )
+
+    completed = client.post(
+        f"/recordings/{recording['id']}/complete",
+        headers=auth_headers(),
+        json={"expected_chunk_count": 3},
+    )
+
+    assert completed.status_code == 200
+    current = client.get(f"/recordings/{recording['id']}/status", headers=auth_headers())
+    assert "transcribing_audio" in current.json()["stages"]
+    session = client.get(f"/sessions/{completed.json()['session_id']}", headers=auth_headers())
+    transcript = session.json()["transcript"]
+    assert transcript == {
+        "status": "pending_transcription",
+        "text": None,
+        "segments": [],
+        "audio_chunk_count": 1,
+        "audio_reference": f"{TEST_TENANT_ID}/{recording['id']}/assembled/audio.webm",
+    }
+    assembled_audio = (
+        Path(__file__).parent
+        / "data"
+        / "recordings"
+        / TEST_TENANT_ID
+        / recording["id"]
+        / "assembled"
+        / "audio.webm"
+    )
+    assert assembled_audio.read_bytes() == b"audio-bytes"
+
+
+def test_rejects_checksum_mismatch_and_missing_chunks(client):
+    recording = create_recording(client, has_audio=False)
+    bad = upload_chunk(client, recording["id"], 0, b"payload", checksum="0" * 64)
+    assert bad.status_code == 409
+
+    assert upload_chunk(client, recording["id"], 1, b"events").status_code == 200
+    completed = client.post(
+        f"/recordings/{recording['id']}/complete",
+        headers=auth_headers(),
+        json={"expected_chunk_count": 2},
+    )
+    assert completed.status_code == 409
+    assert "missing chunks" in completed.json()["detail"]
+
+
+def test_failed_processing_is_visible_in_recording_status(client):
+    recording = create_recording(client, has_audio=False)
+    invalid_events = upload_chunk(
+        client,
+        recording["id"],
+        0,
+        b"not-json",
+        content_type="events",
+    )
+    assert invalid_events.status_code == 200
+
+    completed = client.post(
+        f"/recordings/{recording['id']}/complete",
+        headers=auth_headers(),
+        json={"expected_chunk_count": 1},
+    )
+
+    assert completed.status_code == 409
+    current = client.get(f"/recordings/{recording['id']}/status", headers=auth_headers())
+    assert current.status_code == 200
+    assert current.json()["recording"]["status"] == "failed"
+    assert current.json()["recording"]["error_message"] == (
+        "Recording contains no valid screenshots"
+    )
+
+
+def test_status_marks_recording_failed_when_uploaded_files_are_missing(client):
+    recording = create_recording(client, has_audio=False)
+    uploaded = upload_chunk(
+        client,
+        recording["id"],
+        0,
+        b'{"type":"click","data":{"x":1,"y":2}}\n',
+        content_type="events",
+        media_type="application/x-ndjson",
+    )
+    assert uploaded.status_code == 200
+
+    stored_chunk = (
+        Path(__file__).parent
+        / "data"
+        / "recordings"
+        / TEST_TENANT_ID
+        / recording["id"]
+        / "00000000-events.jsonl"
+    )
+    stored_chunk.unlink()
+
+    current = client.get(f"/recordings/{recording['id']}/status", headers=auth_headers())
+
+    assert current.status_code == 200
+    assert current.json()["recording"]["status"] == "failed"
+    assert current.json()["recording"]["error_message"] == (
+        "Recording evidence files are missing for 1 uploaded chunk(s)."
+    )
+
+
+def test_rejects_invalid_index_and_declared_size(client):
+    recording = create_recording(client)
+    negative = upload_chunk(client, recording["id"], -1)
+    assert negative.status_code == 422
+    wrong_size = client.put(
+        f"/recordings/{recording['id']}/chunks/0",
+        headers=auth_headers(),
+        data={
+            "content_type": "events",
+            "timestamp_start_ms": 0,
+            "timestamp_end_ms": 10_000,
+            "checksum_sha256": hashlib.sha256(b"chunk").hexdigest(),
+            "idempotency_key": f"{recording['id']}:0",
+            "payload_size": 99,
+        },
+        files={"file": ("chunk.bin", b"chunk", "application/octet-stream")},
+    )
+    assert wrong_size.status_code == 409
+
+
+def test_uploaded_chunks_keep_readable_file_extensions(client):
+    recording = create_recording(client, has_audio=True)
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + b"\x00\x00\x00\x10\x00\x00\x00\x10"
+    events = b'{"type":"click","data":{"x":1,"y":2}}\n'
+
+    screenshot = upload_chunk(
+        client,
+        recording["id"],
+        0,
+        png,
+        content_type="screenshots",
+        media_type="application/octet-stream",
+        filename="captured-screen.webp",
+    )
+    event = upload_chunk(
+        client,
+        recording["id"],
+        1,
+        events,
+        content_type="events",
+        media_type="application/octet-stream",
+        filename="events.jsonl",
+    )
+    audio = upload_chunk(
+        client,
+        recording["id"],
+        2,
+        b"audio-bytes",
+        content_type="audio",
+        media_type="application/octet-stream",
+        filename="voice-note.ogg",
+    )
+
+    assert screenshot.status_code == 200
+    assert event.status_code == 200
+    assert audio.status_code == 200
+
+    recording_dir = (
+        Path(__file__).parent / "data" / "recordings" / TEST_TENANT_ID / recording["id"]
+    )
+    assert (recording_dir / "00000000-screenshots.webp").exists()
+    assert (recording_dir / "00000001-events.jsonl").exists()
+    assert (recording_dir / "00000002-audio.ogg").exists()
+
+
+def test_rejects_conflicting_duplicate(client):
+    recording = create_recording(client)
+    assert upload_chunk(client, recording["id"], 0, b"first").status_code == 200
+    conflict = upload_chunk(client, recording["id"], 0, b"second")
+    assert conflict.status_code == 409
+    key_conflict = upload_chunk(
+        client, recording["id"], 0, b"first", idempotency_key="different-key"
+    )
+    assert key_conflict.status_code == 409
+    forged_retry = upload_chunk(
+        client,
+        recording["id"],
+        0,
+        b"not-first",
+        checksum=hashlib.sha256(b"first").hexdigest(),
+    )
+    assert forged_retry.status_code == 409
+
+
+def test_rejects_reused_idempotency_key_on_different_chunk(client):
+    recording = create_recording(client)
+    assert (
+        upload_chunk(
+            client,
+            recording["id"],
+            0,
+            b"first",
+            idempotency_key=f"{recording['id']}:shared-key",
+        ).status_code
+        == 200
+    )
+
+    conflict = upload_chunk(
+        client,
+        recording["id"],
+        1,
+        b"second",
+        idempotency_key=f"{recording['id']}:shared-key",
+    )
+
+    assert conflict.status_code == 409
+    assert "idempotency key" in conflict.json()["detail"]
+
+
+def test_recording_foreign_keys_are_enforced():
+    with SessionLocal() as db:
+        db.add(
+            RecordingRecord(
+                id=str(uuid4()),
+                tenant_id=TEST_TENANT_ID,
+                session_id=str(uuid4()),
+                source_type="desktop",
+                workflow_name="Broken session link",
+                status="recording",
+                uploaded_chunk_count=0,
+                uploaded_bytes=0,
+                has_audio=False,
+                created_at=datetime.now(UTC),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        db.add(
+            RecordingRecord(
+                id=str(uuid4()),
+                tenant_id=str(uuid4()),
+                source_type="desktop",
+                workflow_name="Broken tenant link",
+                status="recording",
+                uploaded_chunk_count=0,
+                uploaded_bytes=0,
+                has_audio=False,
+                created_at=datetime.now(UTC),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+
+
+def test_delete_recording_removes_metadata_and_raw_chunks(client):
+    recording = create_recording(client)
+    assert upload_chunk(client, recording["id"], 0, b"raw-evidence").status_code == 200
+
+    deleted = client.delete(f"/recordings/{recording['id']}", headers=auth_headers())
+
+    assert deleted.status_code == 204
+    missing = client.get(f"/recordings/{recording['id']}/status", headers=auth_headers())
+    assert missing.status_code == 404
+    repeated = client.delete(f"/recordings/{recording['id']}", headers=auth_headers())
+    assert repeated.status_code == 404

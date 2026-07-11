@@ -1,0 +1,17 @@
+node_modules
+out
+dist
+*.log
+.DS_Store
+.dev
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+data/
+apps/api/build/
+.env
+.env.*
+!.env.example
